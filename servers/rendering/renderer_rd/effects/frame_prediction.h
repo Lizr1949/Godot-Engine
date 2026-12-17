@@ -57,10 +57,11 @@ public:
 	// Called once per main-view _render_scene. Reads the global params, advances the frame
 	// parity, evaluates the fallback guard and prepares the uniform block. Returns false
 	// when the feature is disabled (all integration hooks then take the stock path).
-	bool begin_frame(const Transform3D &p_cam_transform, const Projection &p_cam_projection, bool p_is_main_view, int p_viewport_w, int p_viewport_h);
+	bool begin_frame(const Transform3D &p_cam_transform, const Projection &p_cam_projection, const Vector2 &p_taa_jitter, bool p_is_main_view, int p_viewport_w, int p_viewport_h);
 
 	bool is_active() const { return active; }
 	bool is_prediction_frame() const { return prediction_frame; }
+	bool is_fallback_frame() const { return active && fallback_frame; }
 	bool is_probe_frame() const { return active && probe_mode; }
 	int get_debug_mode() const { return params.debug_mode; }
 
@@ -116,6 +117,7 @@ private:
 	bool initialized = false;
 	bool active = false;
 	bool prediction_frame = false;
+	bool fallback_frame = false;
 	bool probe_mode = false;
 	bool has_history = false;
 	int width = 0;
@@ -131,11 +133,14 @@ private:
 	bool fallback_ref_valid = false;
 	Transform3D prev_cam_transform;
 	Projection prev_cam_projection;
+	Vector2 prev_taa_jitter;
 	float prev_fov = 0.0f;
 	Transform3D curr_cam_transform;
 	Projection curr_cam_projection;
+	Vector2 curr_taa_jitter;
 	Transform3D cache_cam_transform;
 	Projection cache_cam_projection;
+	Vector2 cache_taa_jitter;
 	RID cache_src_color;
 	RID cache_src_depth;
 	RID cache_copy_set;
@@ -210,7 +215,7 @@ private:
 	void _read_params();
 	void _ensure_size(int p_width, int p_height);
 	void _free_size_resources();
-	void _fill_params(const Transform3D &p_prev_xf, const Projection &p_prev_proj, const Transform3D &p_curr_xf, const Projection &p_curr_proj);
+	void _fill_params(const Transform3D &p_prev_xf, const Projection &p_prev_proj, const Vector2 &p_prev_jitter, const Transform3D &p_curr_xf, const Projection &p_curr_proj, const Vector2 &p_curr_jitter);
 	RID _make_texture(RD::DataFormat p_format, int p_w, int p_h, uint32_t p_usage_bits);
 	void _create_index_buffers();
 	void _create_uniform_sets();

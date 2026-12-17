@@ -11,7 +11,7 @@
 // nearest foreground, min depth = farthest background) and reproject from the previous frame
 // to the current frame using Reverse-Z depth (near = 1.0, far = 0.0).
 
-layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std140) uniform FrameParams {
 	mat4 prev_inv_view_proj;

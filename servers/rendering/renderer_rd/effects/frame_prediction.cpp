@@ -210,7 +210,7 @@ void FramePredictionEffect::_read_params() {
 	params.frame_pacing_target_hz = vc.z > 0.0f ? vc.z : 0.0f;
 }
 
-bool FramePredictionEffect::begin_frame(const Transform3D &p_cam_transform, const Projection &p_cam_projection, bool p_is_main_view, int p_viewport_w, int p_viewport_h) {
+bool FramePredictionEffect::begin_frame(const Transform3D &p_cam_transform, const Projection &p_cam_projection, const Vector2 &p_taa_jitter, bool p_is_main_view, int p_viewport_w, int p_viewport_h) {
 	if (!initialized) {
 		init();
 	}
@@ -219,11 +219,13 @@ bool FramePredictionEffect::begin_frame(const Transform3D &p_cam_transform, cons
 	if (!params.enabled || !p_is_main_view || p_viewport_w <= 0 || p_viewport_h <= 0) {
 		active = false;
 		prediction_frame = false;
+		fallback_frame = false;
 		return false;
 	}
 	active = true;
 	curr_cam_transform = p_cam_transform;
 	curr_cam_projection = p_cam_projection;
+	curr_taa_jitter = p_taa_jitter;
 
 	if (p_viewport_w != width || p_viewport_h != height || params.tile_size != allocated_tile_size) {
 		width = p_viewport_w;
@@ -246,7 +248,7 @@ bool FramePredictionEffect::begin_frame(const Transform3D &p_cam_transform, cons
 		float dot = CLAMP(fwd_curr.normalized().dot(fwd_prev.normalized()), -1.0f, 1.0f);
 		float angle_deg = Math::rad_to_deg(Math::acos(dot));
 		float fov = p_cam_projection.get_fov();
-		float fov_delta = Math::rad_to_deg(Math::abs(fov - prev_fov));
+		float fov_delta = Math::abs(fov - prev_fov);
 
 		// Distance/screen-adaptive motion guard: project the previous frame's screen-center
 		// reference world point with the previous and current corrected view-projection and
@@ -286,6 +288,7 @@ bool FramePredictionEffect::begin_frame(const Transform3D &p_cam_transform, cons
 		}
 		fallback_ref_valid = true;
 	}
+	fallback_frame = fallback;
 	if (fallback) {
 		fallback_count++;
 	}
@@ -293,25 +296,29 @@ bool FramePredictionEffect::begin_frame(const Transform3D &p_cam_transform, cons
 	// 1:1 alternation: render frame (even), prediction frame (odd).
 	prediction_frame = !fallback && (frame_counter % 2 == 1);
 
-	_fill_params(prev_cam_transform, prev_cam_projection, p_cam_transform, p_cam_projection);
+	_fill_params(prev_cam_transform, prev_cam_projection, prev_taa_jitter, p_cam_transform, p_cam_projection, p_taa_jitter);
 
 	// Per-frame camera history (used by the fallback guard on the next frame).
 	prev_cam_transform = p_cam_transform;
 	prev_cam_projection = p_cam_projection;
+	prev_taa_jitter = p_taa_jitter;
 	prev_fov = p_cam_projection.get_fov();
 	has_history = true;
 	return true;
 }
 
-void FramePredictionEffect::_fill_params(const Transform3D &p_prev_xf, const Projection &p_prev_proj, const Transform3D &p_curr_xf, const Projection &p_curr_proj) {
-	// Godot 4.7.1: scene_data->cam_projection is the raw projection; the engine's actual render
-	// projection is correction * cam_projection where correction = set_depth_correction(flip_y=true)
-	// (Y flip + Reverse-Z remap to [0,1]), and the view matrix is inverse(camera transform).
-	// (Phase 1 saw this already-corrected matrix through RenderSceneData.get_cam_projection().)
-	Projection correction;
-	correction.set_depth_correction(true);
-	Projection curr_proj_c = correction * p_curr_proj;
-	Projection prev_proj_c = correction * p_prev_proj;
+void FramePredictionEffect::_fill_params(const Transform3D &p_prev_xf, const Projection &p_prev_proj, const Vector2 &p_prev_jitter, const Transform3D &p_curr_xf, const Projection &p_curr_proj, const Vector2 &p_curr_jitter) {
+	// scene_data->cam_projection is the raw projection; the engine's actual render projection
+	// is correction * cam_projection where correction = set_depth_correction(flip_y=true) +
+	// add_jitter_offset(taa_jitter) (matching RenderSceneDataRD::get_cam_projection()).
+	Projection prev_corr;
+	prev_corr.set_depth_correction(true);
+	prev_corr.add_jitter_offset(p_prev_jitter);
+	Projection curr_corr;
+	curr_corr.set_depth_correction(true);
+	curr_corr.add_jitter_offset(p_curr_jitter);
+	Projection curr_proj_c = curr_corr * p_curr_proj;
+	Projection prev_proj_c = prev_corr * p_prev_proj;
 	Projection curr_vp = curr_proj_c * Projection(p_curr_xf.affine_inverse());
 	Projection prev_vp = prev_proj_c * Projection(p_prev_xf.affine_inverse());
 	Projection prev_inv = prev_vp.inverse();
@@ -366,10 +373,25 @@ void FramePredictionEffect::_free_size_resources() {
 		return;
 	}
 	// Order matters: uniform sets -> framebuffers -> index arrays -> buffers -> textures.
-	const RID rids[] = { set_ssam, set_warp, set_debug_blit, set_debug_lines, cache_copy_set, probe_copy_set,
-		cache_framebuffer, warp_framebuffer, probe_framebuffer, probe_truth_framebuffer,
+	// Uniform sets and framebuffers that reference external RenderSceneBuffersRD textures
+	// (e.g. cache_copy_set, probe_copy_set, warp_framebuffer) may already have been
+	// auto-freed by RenderingDevice dependency tracking when viewport buffers reallocate.
+	const RID uniform_sets[] = { set_ssam, set_warp, set_debug_blit, set_debug_lines, cache_copy_set, probe_copy_set };
+	for (const RID &rid : uniform_sets) {
+		if (rid.is_valid() && rd->uniform_set_is_valid(rid)) {
+			rd->free_rid(rid);
+		}
+	}
+	const RID framebuffers[] = { cache_framebuffer, warp_framebuffer, probe_framebuffer, probe_truth_framebuffer };
+	for (const RID &rid : framebuffers) {
+		if (rid.is_valid() && rd->framebuffer_is_valid(rid)) {
+			rd->free_rid(rid);
+		}
+	}
+	const RID rids[] = {
 		triangle_index_array, line_index_array, triangle_index_buffer, line_index_buffer,
-		ubo, ssam_buffer, cache_color, cache_depth, probe_color, probe_depth, probe_truth_color, probe_truth_depth };
+		ubo, ssam_buffer, cache_color, cache_depth, probe_color, probe_depth, probe_truth_color, probe_truth_depth
+	};
 	for (const RID &rid : rids) {
 		if (rid.is_valid()) {
 			rd->free_rid(rid);
@@ -546,18 +568,22 @@ RID FramePredictionEffect::_get_copy_set(RID p_color_texture, RID p_depth_textur
 	RID &col_ref = p_probe ? probe_truth_color : cache_src_color;
 	// cache_src_* track the source textures for the last created set; probe sets are rebuilt per use.
 	if (!p_probe) {
-		if (cache_src_color == p_color_texture && cache_src_depth == p_depth_texture && set_ref.is_valid()) {
+		if (cache_src_color == p_color_texture && cache_src_depth == p_depth_texture && set_ref.is_valid() && rd->uniform_set_is_valid(set_ref)) {
 			return set_ref;
 		}
 		if (set_ref.is_valid()) {
-			rd->free_rid(set_ref);
+			if (rd->uniform_set_is_valid(set_ref)) {
+				rd->free_rid(set_ref);
+			}
 			set_ref = RID();
 		}
 		cache_src_color = p_color_texture;
 		cache_src_depth = p_depth_texture;
 	} else {
 		if (set_ref.is_valid()) {
-			rd->free_rid(set_ref);
+			if (rd->uniform_set_is_valid(set_ref)) {
+				rd->free_rid(set_ref);
+			}
 			set_ref = RID();
 		}
 	}
@@ -586,6 +612,7 @@ void FramePredictionEffect::capture_static(RID p_color_texture, RID p_depth_text
 	// Cache camera for probe warps on future render frames.
 	cache_cam_transform = curr_cam_transform;
 	cache_cam_projection = curr_cam_projection;
+	cache_taa_jitter = curr_taa_jitter;
 }
 
 void FramePredictionEffect::run_prediction(RID p_color_texture, RID p_depth_texture, int p_msaa_mode) {
@@ -595,9 +622,12 @@ void FramePredictionEffect::run_prediction(RID p_color_texture, RID p_depth_text
 	int msaa_idx = CLAMP(p_msaa_mode, 0, MAX_MSAA_MODES - 1);
 	last_msaa_mode = msaa_idx;
 	RD *rd = RD::get_singleton();
-	if (!(warp_fb_color == p_color_texture && warp_fb_depth == p_depth_texture && warp_framebuffer.is_valid())) {
+	if (!(warp_fb_color == p_color_texture && warp_fb_depth == p_depth_texture && warp_framebuffer.is_valid() && rd->framebuffer_is_valid(warp_framebuffer))) {
 		if (warp_framebuffer.is_valid()) {
-			rd->free_rid(warp_framebuffer);
+			if (rd->framebuffer_is_valid(warp_framebuffer)) {
+				rd->free_rid(warp_framebuffer);
+			}
+			warp_framebuffer = RID();
 		}
 		warp_framebuffer = rd->framebuffer_create(Vector<RID>{ p_color_texture, p_depth_texture });
 		warp_fb_color = p_color_texture;
@@ -636,7 +666,7 @@ void FramePredictionEffect::run_probe(RID p_truth_color_texture, RID p_truth_dep
 	}
 	// Rewrite the uniform block with the camera the cache was actually captured with as the
 	// "previous" camera, and the current camera as "current".
-	_fill_params(cache_cam_transform, cache_cam_projection, curr_cam_transform, curr_cam_projection);
+	_fill_params(cache_cam_transform, cache_cam_projection, cache_taa_jitter, curr_cam_transform, curr_cam_projection, curr_taa_jitter);
 	{
 		// Copy the current static truth into our own readback-capable RGBA16F texture.
 		RD *rd = RD::get_singleton();

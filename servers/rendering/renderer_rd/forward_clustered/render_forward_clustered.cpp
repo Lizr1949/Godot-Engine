@@ -1809,10 +1809,12 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	bool fp_active = false;
 	bool fp_prediction = false;
 	bool fp_skip_static = false;
+	bool fp_reset_temporal = false;
 	if (frame_prediction != nullptr && !is_reflection_probe && rb_data.is_valid() && rb->get_view_count() == 1) {
-		fp_active = frame_prediction->begin_frame(p_render_data->scene_data->cam_transform, p_render_data->scene_data->cam_projection, true, rb->get_internal_size().width, rb->get_internal_size().height);
+		fp_active = frame_prediction->begin_frame(p_render_data->scene_data->cam_transform, p_render_data->scene_data->cam_projection, p_render_data->scene_data->taa_jitter, true, rb->get_internal_size().width, rb->get_internal_size().height);
 		fp_prediction = fp_active && frame_prediction->is_prediction_frame();
 		fp_skip_static = fp_prediction;
+		fp_reset_temporal = fp_active && frame_prediction->is_fallback_frame();
 	}
 	fp_current_skip_shadows = fp_skip_static;
 
@@ -2321,6 +2323,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 	RID rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_OPAQUE, p_render_data, is_multiview, radiance_texture, samplers, opaque_pass_uniform_buffer_index, true);
 
+	uint32_t opaque_color_pass_flags = using_motion_pass ? (color_pass_flags & ~uint32_t(COLOR_PASS_FLAG_MOTION_VECTORS)) : color_pass_flags;
+	RID opaque_framebuffer = using_motion_pass ? rb_data->get_color_pass_fb(opaque_color_pass_flags) : color_framebuffer;
+
 	{
 		bool render_motion_pass = !render_list[RENDER_LIST_MOTION].elements.is_empty();
 
@@ -2339,8 +2344,6 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 				}
 			}
 
-			uint32_t opaque_color_pass_flags = using_motion_pass ? (color_pass_flags & ~uint32_t(COLOR_PASS_FLAG_MOTION_VECTORS)) : color_pass_flags;
-			RID opaque_framebuffer = using_motion_pass ? rb_data->get_color_pass_fb(opaque_color_pass_flags) : color_framebuffer;
 			RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, PASS_MODE_COLOR, opaque_color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe);
 			if (fp_active) {
 				render_list_params.fp_layer_filter = 1; // static bucket only
@@ -2453,9 +2456,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		// Dynamic opaque bucket: drawn after static snapshot on render frames, or natively
 		// over SSAM-filled color+depth on prediction frames (hardware depth test + MSAA).
 		{
-			RenderListParameters dyn_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, PASS_MODE_COLOR, color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe);
+			RenderListParameters dyn_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, PASS_MODE_COLOR, opaque_color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe);
 			dyn_params.fp_layer_filter = 2; // dynamic bucket only
-			_render_list_with_draw_list(&dyn_params, color_only_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0u, p_render_data->render_region);
+			_render_list_with_draw_list(&dyn_params, opaque_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0u, p_render_data->render_region);
 		}
 		// Deferred motion pass for FSR 2.2 / TAA: always runs on both render & prediction frames
 		// after static capture so moving objects write accurate velocity vectors without ghosting.
@@ -2670,10 +2673,12 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 				params.output = rb->get_upscaled_texture(v);
 				params.z_near = p_render_data->scene_data->z_near;
 				params.z_far = p_render_data->scene_data->z_far;
-				params.fovy = fovy;
+				params.fovy = Math::deg_to_rad(fovy);
 				params.jitter = jitter;
-				params.delta_time = float(time_step);
-				params.reset_accumulation = false; // FIXME: The engine does not provide a way to reset the accumulation.
+				// AMD FSR2 SDK expects frameTimeDelta in milliseconds (divides by 1000.0f internally
+				// and warns if < 1.0f). Clamp to [1.0, 1000.0] ms to guard against zero/spike steps.
+				params.delta_time = CLAMP(float(time_step * 1000.0), 1.0f, 1000.0f);
+				params.reset_accumulation = fp_reset_temporal;
 
 				Projection correction;
 				correction.set_depth_correction(true, true, false);
@@ -2708,7 +2713,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 				params.exposure = exposure;
 				params.dst = rb->get_upscaled_texture(v);
 				params.jitter_offset = jitter;
-				params.reset = reset;
+				params.reset = reset || fp_reset_temporal;
 
 				mfx_temporal_effect->process(rb_data->get_mfx_temporal_context(), params);
 			}

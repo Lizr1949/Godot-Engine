@@ -164,9 +164,9 @@ public:
 		RID output;
 		float z_near = 0.0f;
 		float z_far = 0.0f;
-		float fovy = 0.0f;
+		float fovy = 0.0f; // Vertical FOV in radians (expected by AMD FSR2 SDK).
 		Vector2 jitter;
-		float delta_time = 0.0f;
+		float delta_time = 0.0f; // Frame delta time in milliseconds (expected by AMD FSR2 SDK).
 		float sharpness = 0.0f;
 		bool reset_accumulation = false;
 		Projection reprojection;
