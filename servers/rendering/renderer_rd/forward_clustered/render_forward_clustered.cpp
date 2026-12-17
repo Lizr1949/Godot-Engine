@@ -359,6 +359,12 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 		if (surf->owner->instance_count == 0) {
 			continue;
 		}
+		if (p_params->fp_layer_filter != 0) {
+			bool is_dynamic = (surf->owner->layer_mask & RendererRD::FramePredictionEffect::DYNAMIC_LAYER_BIT) != 0;
+			if ((p_params->fp_layer_filter == 1 && is_dynamic) || (p_params->fp_layer_filter == 2 && !is_dynamic)) {
+				continue;
+			}
+		}
 
 		push_constant.base_index = i + p_params->element_offset;
 
@@ -1165,7 +1171,9 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 				}
 
 				if (!force_alpha && (surf->flags & (GeometryInstanceSurfaceDataCache::FLAG_PASS_DEPTH | GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE))) {
-					rl->add_element(surf);
+					if (!(p_render_list == RENDER_LIST_OPAQUE && fp_skip_static_opaque_lists && (surf->owner->layer_mask & RendererRD::FramePredictionEffect::DYNAMIC_LAYER_BIT) == 0)) {
+						rl->add_element(surf);
+					}
 				}
 
 				if (force_alpha || (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA)) {
@@ -1632,7 +1640,7 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 			}
 		}
 
-		if (p_render_data->cube_shadows.size()) {
+		if (p_render_data->cube_shadows.size() && !fp_current_skip_shadows) {
 			RENDER_TIMESTAMP("Render OmniLight Shadows");
 			// Cube shadows are rendered in their own way.
 			for (const int &index : p_render_data->cube_shadows) {
@@ -1640,7 +1648,7 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 			}
 		}
 
-		if (p_render_data->directional_shadows.size()) {
+		if (p_render_data->directional_shadows.size() && !fp_current_skip_shadows) {
 			//open the pass for directional shadows
 			light_storage->update_directional_shadow_atlas();
 			RD::get_singleton()->draw_list_begin(light_storage->direction_shadow_get_fb(), RD::DRAW_CLEAR_DEPTH, Vector<Color>(), 0.0f);
@@ -1650,7 +1658,7 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 
 	// Render GI
 
-	bool render_shadows = p_render_data->directional_shadows.size() || p_render_data->shadows.size();
+	bool render_shadows = !fp_current_skip_shadows && (p_render_data->directional_shadows.size() || p_render_data->shadows.size());
 	bool render_gi = rb.is_valid() && p_use_gi;
 
 	if (render_shadows && render_gi) {
@@ -1796,6 +1804,17 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	}
 	bool is_reflection_probe = p_render_data->reflection_probe.is_valid();
 	bool is_multiview = rb->get_view_count() > 1;
+
+	// --- TriaRegna SSAM frame prediction (supports single-sample, MSAA 2x/4x/8x, FSR 2.2 / TAA) ---
+	bool fp_active = false;
+	bool fp_prediction = false;
+	bool fp_skip_static = false;
+	if (frame_prediction != nullptr && !is_reflection_probe && rb_data.is_valid() && rb->get_view_count() == 1) {
+		fp_active = frame_prediction->begin_frame(p_render_data->scene_data->cam_transform, p_render_data->scene_data->cam_projection, true, rb->get_internal_size().width, rb->get_internal_size().height);
+		fp_prediction = fp_active && frame_prediction->is_prediction_frame();
+		fp_skip_static = fp_prediction;
+	}
+	fp_current_skip_shadows = fp_skip_static;
 
 	static const int texture_multisamples[RSE::VIEWPORT_MSAA_MAX] = { 1, 2, 4, 8 };
 
@@ -1995,7 +2014,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	// May have changed due to the above (light buffer enlarged, as an example).
 	_update_render_base_uniform_set();
 
+	fp_skip_static_opaque_lists = fp_prediction;
 	_fill_render_list(RENDER_LIST_OPAQUE, p_render_data, PASS_MODE_COLOR, using_sdfgi, using_sdfgi || using_voxelgi, using_motion_pass);
+	fp_skip_static_opaque_lists = false;
 	render_list[RENDER_LIST_OPAQUE].sort_by_key();
 	render_list[RENDER_LIST_MOTION].sort_by_key();
 	render_list[RENDER_LIST_ALPHA].sort_by_reverse_depth_and_priority();
@@ -2165,7 +2186,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 				draw_sky = false;
 			}
 
-			if (draw_sky || draw_sky_fog_only) {
+			if ((draw_sky || draw_sky_fog_only) && !fp_prediction) {
 				// update sky half/quarter res buffers (if required)
 				sky.update_res_buffers(rb, p_render_data->environment, time, sky_luminance_multiplier, sky_brightness_multiplier);
 			}
@@ -2201,7 +2222,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	SceneShaderForwardClustered::ShaderSpecialization base_specialization = scene_shader.default_specialization;
 	base_specialization.use_depth_fog = p_render_data->environment.is_valid() && environment_get_fog_mode(p_render_data->environment) == RSE::EnvironmentFogMode::ENV_FOG_MODE_DEPTH;
 
-	if (depth_pre_pass) { //depth pre pass
+	if (depth_pre_pass && !fp_skip_static) { //depth pre pass
 		bool needs_pre_resolve = _needs_post_prepass_render(p_render_data, using_sdfgi || using_voxelgi);
 		if (needs_pre_resolve) {
 			RENDER_TIMESTAMP("GI + Render Depth Pre-Pass (Parallel)");
@@ -2272,7 +2293,15 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			}
 		}
 	}
-	_pre_opaque_render(p_render_data, using_ssao, using_ssil, using_ssr, using_sscs, using_sdfgi || using_voxelgi, normal_roughness_views, voxel_gi_views);
+	if (fp_prediction) {
+		RID fp_color = use_msaa ? rb->get_color_msaa() : rb->get_internal_texture();
+		RID fp_depth = use_msaa ? rb->get_depth_msaa() : rb->get_depth_texture();
+		frame_prediction->run_prediction(fp_color, fp_depth, (int)msaa);
+		if (frame_prediction->get_debug_mode() == 1 || frame_prediction->get_debug_mode() == 2) {
+			frame_prediction->run_debug_overlay(fp_color, fp_depth, (int)msaa);
+		}
+	}
+	_pre_opaque_render(p_render_data, using_ssao && !fp_prediction, using_ssil && !fp_prediction, using_ssr && !fp_prediction, using_sscs && !fp_prediction, using_sdfgi || using_voxelgi, normal_roughness_views, voxel_gi_views);
 
 	if (current_cluster_builder) {
 		base_specialization.cluster_has_area_light = current_cluster_builder->get_cluster_count_by_type(ClusterBuilderRD::ELEMENT_TYPE_AREA_LIGHT) != 0;
@@ -2313,7 +2342,12 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			uint32_t opaque_color_pass_flags = using_motion_pass ? (color_pass_flags & ~uint32_t(COLOR_PASS_FLAG_MOTION_VECTORS)) : color_pass_flags;
 			RID opaque_framebuffer = using_motion_pass ? rb_data->get_color_pass_fb(opaque_color_pass_flags) : color_framebuffer;
 			RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, PASS_MODE_COLOR, opaque_color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe);
-			_render_list_with_draw_list(&render_list_params, opaque_framebuffer, RD::DrawFlags(load_color ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_COLOR_ALL) | (depth_pre_pass ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_DEPTH), c, 0.0f, 0u, p_render_data->render_region);
+			if (fp_active) {
+				render_list_params.fp_layer_filter = 1; // static bucket only
+			}
+			if (!fp_skip_static) {
+				_render_list_with_draw_list(&render_list_params, opaque_framebuffer, RD::DrawFlags(load_color ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_COLOR_ALL) | (depth_pre_pass ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_DEPTH), c, 0.0f, 0u, p_render_data->render_region);
+			}
 		}
 
 		RD::get_singleton()->draw_command_end_label();
@@ -2331,7 +2365,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			}
 		}
 
-		if (render_motion_pass) {
+		// When SSAM frame prediction is active, defer RENDER_LIST_MOTION until after static capture
+		// so moving objects never bake into static cache and always write velocity on prediction frames.
+		if (render_motion_pass && !fp_active) {
 			RD::get_singleton()->draw_command_begin_label("Render Motion Pass");
 
 			RENDER_TIMESTAMP("Render Motion Pass");
@@ -2358,8 +2394,10 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			}
 		}
 
-		RENDER_TIMESTAMP("Process Post Opaque Compositor Effects");
-		_process_compositor_effects(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_POST_OPAQUE, p_render_data);
+		if (!fp_prediction) {
+			RENDER_TIMESTAMP("Process Post Opaque Compositor Effects");
+			_process_compositor_effects(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_POST_OPAQUE, p_render_data);
+		}
 	}
 
 	if (debug_voxelgis) {
@@ -2395,6 +2433,47 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 		RD::get_singleton()->draw_list_end();
 		RD::get_singleton()->draw_command_end_label();
+	}
+
+	if (fp_active) {
+		if (!fp_prediction) {
+			// Stage 3.1: when MSAA is enabled, resolve static color+depth into single-sample
+			// buffers BEFORE capturing the persistent static cache.
+			if (use_msaa) {
+				RD::get_singleton()->texture_resolve_multisample(rb->get_color_msaa(0), rb->get_internal_texture(0));
+				resolve_effects->resolve_depth(rb->get_depth_msaa(0), rb->get_depth_texture(0), rb->get_internal_size(), texture_multisamples[msaa]);
+			}
+			// Render frame: probe (optional, reads the previous cache) then snapshot the clean
+			// static color+depth cache BEFORE dynamic opaque & motion buckets are drawn.
+			if (frame_prediction->is_probe_frame()) {
+				frame_prediction->run_probe(rb->get_internal_texture(), rb->get_depth_texture());
+			}
+			frame_prediction->capture_static(rb->get_internal_texture(), rb->get_depth_texture());
+		}
+		// Dynamic opaque bucket: drawn after static snapshot on render frames, or natively
+		// over SSAM-filled color+depth on prediction frames (hardware depth test + MSAA).
+		{
+			RenderListParameters dyn_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, PASS_MODE_COLOR, color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe);
+			dyn_params.fp_layer_filter = 2; // dynamic bucket only
+			_render_list_with_draw_list(&dyn_params, color_only_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0u, p_render_data->render_region);
+		}
+		// Deferred motion pass for FSR 2.2 / TAA: always runs on both render & prediction frames
+		// after static capture so moving objects write accurate velocity vectors without ghosting.
+		if (!render_list[RENDER_LIST_MOTION].elements.is_empty()) {
+			RD::get_singleton()->draw_command_begin_label("Render Motion Pass (FP)");
+			RENDER_TIMESTAMP("Render Motion Pass");
+			RID motion_rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_MOTION, p_render_data, is_multiview, radiance_texture, samplers, opaque_pass_uniform_buffer_index, true);
+			RenderListParameters motion_params(render_list[RENDER_LIST_MOTION].elements.ptr(), render_list[RENDER_LIST_MOTION].element_info.ptr(), render_list[RENDER_LIST_MOTION].elements.size(), reverse_cull, PASS_MODE_COLOR, color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, motion_rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe);
+			_render_list_with_draw_list(&motion_params, color_framebuffer);
+			RD::get_singleton()->draw_command_end_label();
+		}
+		if (!fp_prediction) {
+			if (frame_prediction->get_debug_mode() == 1) {
+				RID fp_color = use_msaa ? rb->get_color_msaa() : rb->get_internal_texture();
+				RID fp_depth = use_msaa ? rb->get_depth_msaa() : rb->get_depth_texture();
+				frame_prediction->run_debug_overlay(fp_color, fp_depth, (int)msaa);
+			}
+		}
 	}
 
 	if (use_msaa) {
@@ -2669,6 +2748,19 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			sdfgi->debug_draw(p_render_data->scene_data->view_count, p_render_data->scene_data->view_projection, p_render_data->scene_data->cam_transform, size.x, size.y, rb->get_render_target(), source_texture, view_rids);
 		}
 	}
+
+	if (fp_active) {
+		int fp_static_drawn = 0;
+		if (!fp_prediction) {
+			for (int i = 0; i < (int)render_list[RENDER_LIST_OPAQUE].elements.size(); i++) {
+				if ((render_list[RENDER_LIST_OPAQUE].elements[i]->owner->layer_mask & RendererRD::FramePredictionEffect::DYNAMIC_LAYER_BIT) == 0) {
+					fp_static_drawn++;
+				}
+			}
+		}
+		frame_prediction->end_frame(fp_static_drawn, !fp_prediction);
+	}
+	fp_current_skip_shadows = false;
 }
 
 void RenderForwardClustered::_render_buffers_debug_draw(const RenderDataRD *p_render_data) {
@@ -5236,6 +5328,10 @@ void RenderForwardClustered::_update_shader_quality_settings() {
 RenderForwardClustered::RenderForwardClustered() {
 	singleton = this;
 
+	/* TriaRegna Frame Prediction (SSAM + MSAA + FSR2/TAA motion synergy) */
+	frame_prediction = memnew(RendererRD::FramePredictionEffect());
+	frame_prediction->init();
+
 	/* SCENE SHADER */
 
 	{
@@ -5396,6 +5492,11 @@ RenderForwardClustered::RenderForwardClustered() {
 }
 
 RenderForwardClustered::~RenderForwardClustered() {
+	if (frame_prediction != nullptr) {
+		frame_prediction->finalize();
+		memdelete(frame_prediction);
+		frame_prediction = nullptr;
+	}
 	if (ss_effects != nullptr) {
 		memdelete(ss_effects);
 		ss_effects = nullptr;
