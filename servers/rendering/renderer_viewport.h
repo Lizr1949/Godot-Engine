@@ -107,6 +107,7 @@ public:
 		float mesh_lod_threshold = 1.0;
 
 		uint64_t last_pass = 0;
+		uint64_t temporal_history_epoch = 0;
 
 		RSE::ViewportDebugDraw debug_draw = RSE::VIEWPORT_DEBUG_DRAW_DISABLED;
 
@@ -279,6 +280,7 @@ public:
 	void viewport_set_msaa_3d(RID p_viewport, RSE::ViewportMSAA p_msaa);
 	void viewport_set_screen_space_aa(RID p_viewport, RSE::ViewportScreenSpaceAA p_mode);
 	void viewport_set_use_taa(RID p_viewport, bool p_use_taa);
+	void viewport_reset_temporal_history(RID p_viewport);
 	void viewport_set_use_debanding(RID p_viewport, bool p_use_debanding);
 	void viewport_set_force_motion_vectors(RID p_viewport, bool p_force_motion_vectors);
 	void viewport_set_use_occlusion_culling(RID p_viewport, bool p_use_occlusion_culling);

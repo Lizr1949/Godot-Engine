@@ -308,6 +308,7 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 			rb_config.set_use_debanding(p_viewport->use_debanding);
 
 			p_viewport->render_buffers->configure(&rb_config);
+			p_viewport->render_buffers->set_temporal_history_epoch(p_viewport->temporal_history_epoch);
 		}
 	}
 }
@@ -1492,6 +1493,16 @@ void RendererViewport::viewport_set_use_taa(RID p_viewport, bool p_use_taa) {
 	}
 
 	_configure_3d_render_buffers(viewport);
+}
+
+void RendererViewport::viewport_reset_temporal_history(RID p_viewport) {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL(viewport);
+
+	viewport->temporal_history_epoch++;
+	if (viewport->render_buffers.is_valid()) {
+		viewport->render_buffers->set_temporal_history_epoch(viewport->temporal_history_epoch);
+	}
 }
 
 void RendererViewport::viewport_set_use_debanding(RID p_viewport, bool p_use_debanding) {

@@ -100,6 +100,9 @@ public:
 class RenderSceneBuffers : public RefCounted {
 	GDCLASS(RenderSceneBuffers, RefCounted);
 
+private:
+	uint64_t temporal_history_epoch = 0;
+
 protected:
 	static void _bind_methods();
 
@@ -114,4 +117,7 @@ public:
 	virtual void set_texture_mipmap_bias(float p_texture_mipmap_bias) = 0;
 	virtual void set_anisotropic_filtering_level(RSE::ViewportAnisotropicFiltering p_anisotropic_filtering_level) = 0;
 	virtual void set_use_debanding(bool p_use_debanding) = 0;
+
+	void set_temporal_history_epoch(uint64_t p_epoch) { temporal_history_epoch = p_epoch; }
+	uint64_t get_temporal_history_epoch() const { return temporal_history_epoch; }
 };

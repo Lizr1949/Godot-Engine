@@ -86,7 +86,9 @@ vec3 apply_color_correction(vec3 color) {
 uniform sampler3D source_color_correction; //texunit:2
 
 vec3 apply_color_correction(vec3 color) {
-	return textureLod(source_color_correction, color, 0.0).rgb;
+	vec3 lut_size = vec3(textureSize(source_color_correction, 0));
+	vec3 uvw = (clamp(color, 0.0, 1.0) * (lut_size - 1.0) + 0.5) / lut_size;
+	return textureLod(source_color_correction, uvw, 0.0).rgb;
 }
 #endif // USE_1D_LUT
 #endif // USE_COLOR_CORRECTION

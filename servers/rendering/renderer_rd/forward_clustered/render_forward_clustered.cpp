@@ -1401,6 +1401,7 @@ void RenderForwardClustered::_update_volumetric_fog(Ref<RenderSceneBuffersRD> p_
 		settings.is_using_radiance_octmap_array = is_using_radiance_octmap_array();
 		settings.max_cluster_elements = RendererRD::LightStorage::get_singleton()->get_max_cluster_elements();
 		settings.volumetric_fog_filter_active = get_volumetric_fog_filter_active();
+		settings.reset_temporal = rb_data.is_valid() && rb_data->pending_temporal_reset;
 
 		settings.shadow_sampler = shadow_sampler;
 		settings.shadow_atlas_depth = RendererRD::LightStorage::get_singleton()->owns_shadow_atlas(p_shadow_atlas) ? RendererRD::LightStorage::get_singleton()->shadow_atlas_get_texture(p_shadow_atlas) : RID();
@@ -1816,6 +1817,16 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		fp_skip_static = fp_prediction;
 		fp_reset_temporal = fp_active && frame_prediction->is_fallback_frame();
 	}
+	bool viewport_reset_temporal = false;
+	if (rb_data.is_valid() && rb.is_valid()) {
+		uint64_t cur_epoch = rb->get_temporal_history_epoch();
+		if (cur_epoch != rb_data->last_temporal_history_epoch) {
+			rb_data->last_temporal_history_epoch = cur_epoch;
+			viewport_reset_temporal = true;
+		}
+		rb_data->pending_temporal_reset = fp_reset_temporal || viewport_reset_temporal;
+	}
+	bool reset_temporal = fp_reset_temporal || viewport_reset_temporal;
 	fp_current_skip_shadows = fp_skip_static;
 
 	static const int texture_multisamples[RSE::VIEWPORT_MSAA_MAX] = { 1, 2, 4, 8 };
@@ -2678,7 +2689,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 				// AMD FSR2 SDK expects frameTimeDelta in milliseconds (divides by 1000.0f internally
 				// and warns if < 1.0f). Clamp to [1.0, 1000.0] ms to guard against zero/spike steps.
 				params.delta_time = CLAMP(float(time_step * 1000.0), 1.0f, 1000.0f);
-				params.reset_accumulation = fp_reset_temporal;
+				params.reset_accumulation = reset_temporal;
 
 				Projection correction;
 				correction.set_depth_correction(true, true, false);
@@ -2713,7 +2724,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 				params.exposure = exposure;
 				params.dst = rb->get_upscaled_texture(v);
 				params.jitter_offset = jitter;
-				params.reset = reset || fp_reset_temporal;
+				params.reset = reset || reset_temporal;
 
 				mfx_temporal_effect->process(rb_data->get_mfx_temporal_context(), params);
 			}
@@ -2723,9 +2734,12 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		} else if (using_taa) {
 			RD::get_singleton()->draw_command_begin_label("TAA");
 			RENDER_TIMESTAMP("TAA");
-			taa->process(rb, rb->get_base_data_format(), p_render_data->scene_data->z_near, p_render_data->scene_data->z_far);
+			taa->process(rb, rb->get_base_data_format(), p_render_data->scene_data->z_near, p_render_data->scene_data->z_far, reset_temporal);
 			RD::get_singleton()->draw_command_end_label();
 		}
+	}
+	if (rb_data.is_valid()) {
+		rb_data->pending_temporal_reset = false;
 	}
 
 	if (rb_data.is_valid()) {

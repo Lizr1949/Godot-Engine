@@ -352,6 +352,7 @@ public:
 		bool is_using_radiance_octmap_array;
 		uint32_t max_cluster_elements;
 		bool volumetric_fog_filter_active;
+		bool reset_temporal = false;
 		RID shadow_sampler;
 		RID voxel_gi_buffer;
 		RID shadow_atlas_depth;

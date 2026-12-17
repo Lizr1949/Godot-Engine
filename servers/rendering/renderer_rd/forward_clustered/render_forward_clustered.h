@@ -103,6 +103,8 @@ public:
 
 	public:
 		ClusterBuilderRD *cluster_builder = nullptr;
+		uint64_t last_temporal_history_epoch = 0;
+		bool pending_temporal_reset = false;
 
 		struct SSEffectsData {
 			Projection ssil_last_frame_projections[RendererSceneRender::MAX_RENDER_VIEWS];
